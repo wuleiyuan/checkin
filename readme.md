@@ -1,74 +1,155 @@
 # Checkin
 
-GLaDOS [签到控制台][checkin] 的自动签到与兜底巡检方案。
+GLaDOS [签到控制台][checkin] 的自动签到方案：**GitHub 负责调度，本机 Mac 用真实 Chrome 执行**。
 
 ([GLaDOS][glados] 可用邀请码: `MW4DK-O0RSF-C7AOU-EN1MP`, 双方都有奖励天数)
 
-> **重要（2026-11-19 修订）**：本仓库的 GitHub Actions **不再定时签到**，只负责**兜底巡检 + 告警 + 手动诊断**。
-> 真正的签到在**你本机真实 Chrome** 里完成。原因见下方「为什么签到搬离 GitHub Actions」。
+> **重要（2026-12-07 修订）**：GitHub Actions **重新负责签到**，但执行者不是云端虚拟机，
+> 而是挂在本仓库上的 **self-hosted runner（你自己的 Mac）**。云端虚拟机永远签不了，原因见下。
 
 ## 它怎么工作
 
 | 环节 | 在哪里跑 | 做什么 |
 | --- | --- | --- |
-| **真签到** | 你的 Mac（本机真实 Chrome） | launchd 08:30 / 09:30 / 21:30 / 21:45 + WorkBuddy 自动化，用真实浏览器渲染 Cloudflare Turnstile 后点 Checkin |
-| **兜底巡检** | 本仓库 GitHub Actions，每天北京时间 **22:23**（UTC 14:23） | 核对积分流水，判断当天该不该签的那天有没有签到记录；漏签 / Cookie 失效才推送，**已签静默不打扰** |
-| **手动诊断** | 本仓库 Actions 手动触发 | 看云端签到返回的真实 `code:5` 原始结果 |
+| **调度** | GitHub Actions | 每天北京时间 **08:17**（UTC 00:17）定时触发，排队、记录、失败告警 |
+| **真签到** | 本仓库 self-hosted runner（你的 Mac） | 启动真实 Chrome → 渲染 Cloudflare Turnstile → 点 Checkin → 读接口返回 |
+| **兜底巡检** | GitHub 托管 runner | 每天北京时间 **22:23**（UTC 14:23）核对积分流水，漏签 / Cookie 失效才推送 |
+| **手动诊断** | GitHub 托管 runner | 可选，看云端 API 签到返回的真实 `code:5` |
 
-**为什么签到搬离 GitHub Actions**：GLaDOS 自 2026-11 起要求 Cloudflare Turnstile token。GitHub 托管 runner 是数据中心 IP，CF 的 pat 端点返回 401、Turnstile 组件不渲染、token 恒为 0 → 接口返回 `code:5`。这不是代码 bug，改代码修不了；过去靠 `EXPECT_TURNSTILE_BLOCK` 把 `code:5` 记成「跳过」让 Actions 变绿，属于自欺（绿了但没签到），现已移除该班次。
+### 为什么必须是 self-hosted runner
 
-## 使用说明
-
-### 一、本地签到（真正干活的）
-
-在你的 Mac 上用真实 Chrome 登录 [GLaDOS 签到控制台][checkin] 完成签到，并配置 launchd 定时（08:30 / 09:30 / 21:30 / 21:45）+ WorkBuddy 自动化。自动签到是否真的成功，以**本机 `state.json` 的 `lastAutoDate`** 为准——云端流水只能证明「账号那天签到了」，不能证明是程序签的（手动补签记录一样）。
-
-### 二、云端巡检与告警（本仓库）
-
-1. Fork 这个仓库。
-2. 登录 [GLaDOS][glados]，用 DevTools → Application → Cookies 复制**全部四枚 Cookie**：`koa:sess`、`koa:sess.sig`、`gld:sess`、`gld:sess.sig`。
-3. 在仓库 **Settings → Secrets and variables → Actions** 添加 Secret `GLADOS`，值为上面四枚 Cookie 拼成的字符串（注意：是 `GLADOS`，不是 `GLADOS_COOKIE`）。本地签到用的 `cookie.txt` 也要同步更新。
-4. **启用 Actions**。仓库自带每天北京时间 22:23（UTC 14:23）的巡检 schedule，已签到时静默绿灯，真漏签 / Cookie 失效才推送。
-5. 如需推送通知，用 [PushPlus][pushplus]，添加 Token 到 Secret `NOTIFY`。
-6. 手动诊断：Actions → Run workflow，`mode` 选 `checkin` 可看到云端真实 `code:5`；默认 `monitor` 只跑巡检。
-
-> GitHub schedule 常延迟数小时（实测 2026-11-15 从 UTC 14:23 延迟到 19:50）。巡检按北京时间判断：00:00–08:59 运行核对**昨日**，09:00 及以后核对**当日**，避免凌晨误报漏签。
-> Cookie 有效期通常一个月左右；仓库连续 60 天无提交时 Actions 定时任务会被自动暂停。收到「Cookie 已失效」推送时，重新登录抓取四枚 Cookie 并更新 Secret `GLADOS`。
-
-### 三、想让 GitHub 自己签到（唯一正当路径）
-
-只能用 **self-hosted runner**（家宽住宅 IP + 真实 Chrome，不要用会睡眠的 Mac）：
-
-1. 在常开设备上装 actions runner，label 加 `glados`。
-2. 把 `.github/workflows/run.yml` 的 `runs-on` 改为 `[self-hosted, glados]`。
-3. 在 `schedule` 里加回 `cron: '17 0 * * *'`（北京时间 08:17）。
-
-浏览器里拿到的实时 `TURNSTILE_TOKEN` 也可存成 Secret 供手动诊断注入，但有效期极短，不适合长期无人值守。
-
-## 结果判定
-
-GLaDOS 在 Cookie 失效/未授权时**依然返回 HTTP 200**，响应体为 `{"code":-2,"message":"没有权限"}`。因此绝不能靠 HTTP 状态码或「有没有抛异常」判断成败，只能看响应体里的 `code`：
-
-| code | 含义 | 通知标题 | Actions |
-| --- | --- | --- | --- |
-| `0` | 签到成功 | 签到成功 ✅ | 绿色 |
-| `1` | 今日已签到 | 今日已签到（重复执行） | 绿色 |
-| `5` | Cloudflare Turnstile 人机验证未过（`reason: turnstile`, `retryable: true`） | 签到失败 ❌ 需要 Cloudflare 人机验证 | **红色**（手动诊断）/ 已移除定时班次 |
-| `-2` | Cookie 失效/未授权 | 签到失败 ❌ Cookie 已失效 | **红色** |
-| 其他 | 未知错误 | 签到失败 ❌ (code=…) | **红色** |
-
-签到失败时进程退出码为 1，Actions 会变红，不会再出现「提示成功但其实没签到」的假绿灯。云端脚本会换全新 nonce 重试 3 次（`code:5` / `retryable` 时），并对每个请求做超时 + 指数退避、双域名（glados.rocks 主 / glados.network 备）轮询。
-
-巡检侧（`monitor.js`）的判定另有一套口径：按积分流水 `GET /api/user/points` 的 `history[]` 里 `detail == 目标日(Asia/Shanghai)` 且 `business == system:checkin` 记录判定；已签静默绿灯，未签 / Cookie 失效推送，接口不可用变红但不推送（不制造假报警）。
-
-## 2026-11 签到前置流程（逆向自官方前端 JS）
+GLaDOS 自 2026-11 起，签到流程第 3 步要求 **Cloudflare Turnstile token**：
 
 1. `GET /api/user/checkin/challenge` → `{ nonce, ttl, turnstile: sitekey }`
 2. `proof = SHA-256(nonce + '.glados-observe-v1')` 的 hex
-3. 浏览器渲染 Cloudflare Turnstile 组件拿到 token
+3. **浏览器渲染 Cloudflare Turnstile 组件拿到 token**
 4. `POST /api/user/checkin  { nonce, proof, tsState, turnstile }`
 
-本仓库脚本能完成 1、2、4，但 CI 里生成不了第 3 步的 token；这正是云端签到必然 `code:5` 的根因。
+第 3 步的 token 是 Cloudflare 用私钥签发的「这台浏览器真的跑过 JS」的证明，**在服务端算不出来，也没法伪造**。GitHub 托管 runner 是数据中心 IP，CF 的 pat 端点直接 401、Turnstile 组件不渲染、token 恒为 0 → 接口返回 `code:5`。
+
+2026-11-14 三轮实测（有界面 Chrome + xvfb、强制 IPv4、`webdriver=false`）与 11-19 复核结论一致：sitekey `0x4AAAAAAFF5pkT0bg7fX7nw` 未变、challenge 正常下发 nonce/ttl=300s、proof 服务端仍然接受，**唯一缺的就是 turnstile token**。这是 CF 对机房 IP 的策略，改代码修不了。
+
+换到自己的 Mac（家宽 IP + 真实 Chrome）后，token 正常生成，签到就是正常通过验证，不是绕过。
+
+### 为什么用 self-hosted runner 而不是本机 launchd
+
+- **睡过的班次不会丢**：GitHub 负责排队，Mac 睡眠错过 08:17 后醒来会领到排队中的任务补跑；launchd 的时间点过了就是过了。
+- **调度与执行分离**：时间表、历史、失败通知都在 GitHub 上看得到，不用翻本机日志。
+- **单点权威**：签到成功与否有 GitHub Actions 的绿/红记录，不依赖本机 `state.json`。
+
+## 使用说明
+
+### 一、在 Mac 上装 self-hosted runner（一次性）
+
+```bash
+mkdir -p ~/actions-runner && cd ~/actions-runner
+# 下载（本机直连 GitHub release 会 SSL 失败，走本机代理）
+curl -x http://127.0.0.1:7890 -fL -o runner.tar.gz \
+  https://github.com/actions/runner/releases/download/v2.338.2/actions-runner-osx-arm64-2.338.2.tar.gz
+# 校验（Apple Silicon 版）
+shasum -a 256 runner.tar.gz
+# 期望 25a065af409ffa317ab4d5a3b614dd15fc9c40f2172bc1b35a1b1258e919a388
+tar xzf runner.tar.gz
+
+# 注册（token 在仓库 Settings → Actions → Runners → New self-hosted runner 取）
+./config.sh --url https://github.com/wuleiyuan/checkin \
+  --token <REGISTRATION_TOKEN> \
+  --name mac-glados --labels glados,macos,arm64 \
+  --work _work --unattended --replace
+
+# 装成开机自启的 launchd 服务
+./svc.sh install
+./svc.sh start
+```
+
+> `svc.sh` 必须在**普通终端**里跑，不要放在沙箱/受限 shell 里——受限环境下 `launchctl bootstrap` 会返回
+> `Bootstrap failed: 5: Input/output error`。
+
+确认在线：
+
+```bash
+gh api repos/wuleiyuan/checkin/actions/runners --jq '.runners[]|{name,status,labels:[.labels[].name]}'
+# {"busy":false,"labels":["self-hosted","macOS","ARM64","glados"],"name":"mac-glados","status":"online"}
+```
+
+### 二、配置 Cookie 与通知（本仓库 Settings）
+
+1. 登录 [GLaDOS][glados]，DevTools → Application → Cookies，复制**全部四枚**：`koa:sess`、`koa:sess.sig`、`gld:sess`、`gld:sess.sig`。缺 `gld:sess` 会直接判 Cookie 不完整。
+2. **Settings → Secrets and variables → Actions → Secrets** 新建 `GLADOS`，值为四枚 Cookie 拼成的 `k=v; k=v; ...` 字符串。
+   > 必须是 **Secret**，不能是 Variable：Variable 是明文存储、有读权限的人都能看到。
+3. 需要推送提醒就加 Secret `NOTIFY`（[PushPlus][pushplus] 的 token）。
+4. 可选 Variable：
+   - `GLADOS_USER_AGENT`：与 Cookie 同源浏览器的完整 UA（默认用脚本内置的 Chrome/157 macOS UA）。
+   - `CHECKIN_PROBE=1`：链路自检模式，只检查登录态 / Turnstile / 按钮，不点签到。
+
+### 三、日常
+
+- 什么都不用做。北京时间 08:17 自动签到，22:23 自动巡检。
+- 想手动跑一次：Actions → run → Run workflow，`mode` 选：
+  - `browser`：本机真实浏览器立即签到（跑在你的 Mac 上）
+  - `monitor`：只巡检（默认）
+  - `api`：云端 API 诊断，故意暴露真实 `code:5`
+
+## 结果判定
+
+GLaDOS 在 Cookie 失效/未授权时**依然返回 HTTP 200**，响应体为 `{"code":-2,"message":"没有权限"}`。因此绝不能靠 HTTP 状态码判断成败，只能看响应体里的 `code`：
+
+| code | 含义 | 行为 | Actions |
+| --- | --- | --- | --- |
+| `0` | 签到成功 | 记录成功 | 绿色 |
+| `1` | 今日已签到（重复执行） | 不重复加分，正常退出 | 绿色 |
+| `4` | 设备校验不通过 | 提示删 Chrome profile 重试 / 更新 UA | **红色** |
+| `5` | Cloudflare Turnstile 未过 | 提示检查网络、IP 是否被 CF 标记 | **红色** |
+| `-2` | Cookie 失效/未授权 | 提示重新抓四枚 Cookie 更新 `GLADOS` | **红色** |
+| 其他 | 未知错误 | 打印原始返回 | **红色** |
+
+签到失败时进程退出码为 1，Actions 变红。不会出现「提示成功但其实没签到」的假绿灯。
+
+**`code:1` 不是本程序签到成功**：说明今天已经签过了，但可能是别的端或人工签的。每条日志都会明确写出这一点，不谎称自动成功。
+
+### 巡检（`monitor.js`）的口径
+
+只看积分流水 `GET /api/user/points` 的 `history[]` 里 `detail == 目标日(Asia/Shanghai)` 且 `business == system:checkin` 的记录：
+
+- 已签 → 静默绿灯，不打扰
+- 未签 / Cookie 失效 → 推送提醒
+- 接口不可用 → 变红但不推送（不制造假报警）
+
+按北京时间判断星期：**00:00–08:59 运行时核对昨日**，**09:00 及以后核对当日**——GitHub schedule 常延迟数小时（实测 2026-11-15 从 UTC 14:23 延迟到 19:50），不这样处理会在凌晨误报漏签。
+
+流水只能证明「账号没漏签」，不能证明「自动签到程序成功」——人工补签留的记录完全一样。
+
+## 实现要点
+
+### 为什么 spawn 普通 Chrome 而不是 `playwright.launch()`
+
+实测 `playwright.launch()` 带的自动化标记会让 GLaDOS 判定为 Bot，直接返回 `code:4` 设备校验失败。脚本的做法是：
+
+1. `spawn` 一个普通 Chrome 进程，带 `--remote-debugging-port=9333 --disable-blink-features=AutomationControlled`
+2. `chromium.connectOverCDP('http://127.0.0.1:9333')` 接管
+
+这才是干净的浏览器指纹。
+
+### Chrome profile 放在工作区外
+
+路径是 `~/.glados-checkin/chrome-profile`（`CHECKIN_PROFILE` 可覆盖），不是仓库目录里。因为 self-hosted runner 每次 checkout 会 `git clean` 工作区，profile 放里面会每次重建全新身份，容易触发设备校验。
+
+### 代理变量必须清掉
+
+CDP 走 `127.0.0.1:9333`，如果有 `HTTP_PROXY` 之类的环境变量，回环请求会被代理劫持。脚本启动时清空所有代理变量并把 `NO_PROXY` 设为 `127.0.0.1,localhost`。
+
+### self-hosted job 不用 `actions/setup-node`
+
+本机 runner 自带 Node 22，而 `setup-node` 要从 nodejs.org 下载（这台机器直连会挂住，日志表现为卡在 setup-node 步骤数分钟）。workflow 里直接用 runner 环境里的 `node` / `npm`。
+
+## 相关文件
+
+| 文件 | 作用 |
+| --- | --- |
+| `checkin-browser.js` | 本机真实 Chrome 签到（self-hosted runner 执行） |
+| `main.js` | 纯 API 签到，仅用于云端诊断（`code:5` 复现） |
+| `monitor.js` | 云端积分流水巡检 |
+| `.github/workflows/run.yml` | 三个 job：`browser-checkin` / `monitor` / `api-diagnostic` |
 
 [glados]: https://github.com/glados-network/GLaDOS
 [checkin]: https://glados.rocks/console/checkin

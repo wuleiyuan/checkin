@@ -5,10 +5,13 @@
  * 云端机房 IP 无法生成 Turnstile token，直接签到必然 code:5，
  * 所以这里只做「该核对的那天到底签没签」的核对：
  *
- *   - 该日已有签到记录 → 静默绿灯，不推送（避免每天一条噪音）
- *   - 该日没有签到记录 → 推送提醒
- *   - Cookie 失效       → 推送提醒更新 Secret GLADOS
- *   - 巡检接口不可用     → Actions 变红但不推送（不制造假报警）
+ * 2026-12-07 修订（用户诉求：每天只看 PushPlus 有没有推成功即可）：
+ *   改成「每次巡检都推一条明确结果」——成功推 ✅，漏签/失效/接口异常推 ⚠️/❌。
+ *   这样用户每天瞄一眼微信即可确认签到状态；任何一天没收到推送本身也是异常信号。
+ *   - 该日已有签到记录 → 推 ✅ 签到成功（含积分/余额/连续天数）
+ *   - 该日没有签到记录 → 推 ⚠️ 未签到
+ *   - Cookie 失效       → 推 ❌ Cookie 失效，更新 Secret GLADOS
+ *   - 巡检接口不可用     → 推 ⚠️ 未能确认（明确告知"不是成功"，不制造绿灯假象）
  *
  * 为什么不能无脑查「今天」：
  * GitHub 免费版 scheduled workflow 常延迟数小时。实测 2026-11-15 晚班
@@ -108,13 +111,26 @@ const request = async (path, headers) => {
 
 const push = async (title, lines) => {
   const token = process.env.NOTIFY
-  if (!token) return false
-  await fetch('https://www.pushplus.plus/send', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ token, title, content: lines.join('<br>'), template: 'markdown' }),
-  })
-  return true
+  if (!token) {
+    console.log('未配置 NOTIFY Secret，未推送')
+    return false
+  }
+  try {
+    const res = await fetchWithTimeout('https://www.pushplus.plus/send', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ token, title, content: lines.join('<br>'), template: 'markdown' }),
+    }, TIMEOUT_MS)
+    const body = await res.text()
+    let parsed = {}
+    try { parsed = JSON.parse(body) } catch {}
+    const sent = res.ok && (parsed?.code === 200 || parsed?.data != null)
+    console.log(sent ? `已推送提醒：${title}` : `PushPlus 推送失败：HTTP ${res.status} ${body.slice(0, 120)}`)
+    return sent
+  } catch (e) {
+    console.log(`PushPlus 推送异常：${e.message || e}`)
+    return false
+  }
 }
 
 const main = async () => {
@@ -147,9 +163,15 @@ const main = async () => {
   try {
     points = await request('/api/user/points', headers)
   } catch (e) {
-    const lines = [`巡检接口不可用：${e.message || e}`, '云端无法核对签到状态，本地脚本仍在运行，此处不算签到失败。', `<${REPO_URL}>`]
-    console.log('巡检异常 ⚠️ 接口不可用（不推送，避免假报警）')
+    const lines = [
+      `巡检接口不可用：${e.message || e}`,
+      '云端这次没能核对签到状态——这不等于签到失败，但也不是成功确认。',
+      '本机脚本仍在运行；若稍后恢复，下一班巡检会补推一条明确结果。',
+      `<${REPO_URL}>`,
+    ]
+    console.log('巡检异常 ⚠️ 接口不可用')
     lines.forEach((l) => console.log(l))
+    await push(`⚠️ GLaDOS 巡检异常（未能确认 ${targetDate} 签到）`, lines)
     process.exitCode = 1
     return
   }
@@ -171,11 +193,17 @@ const main = async () => {
   const hit = history.find((x) => x.detail === targetDate && /checkin/i.test(x.business || ''))
 
   if (hit) {
-    // 静默绿灯：账号该日没漏签，不推送任何消息。
-    // 注意：不宣称「自动签到成功」——人工补签也会产生同样的流水记录。
-    console.log(`${targetDate} 账号已签到 ✅ +${hit.change} 分，余额 ${hit.balance}（静默）`)
-    console.log(`积分：${points.points} | 连续：${points.streak ?? '?'} 天`)
-    console.log('说明：流水无法区分签到来源，自动签到是否成功以本机 state.json / lastAutoDate 为准')
+    const lines = [
+      `核对日期：${targetDate}（Asia/Shanghai）`,
+      `结果：✅ 账号当天已签到，+${hit.change} 分`,
+      `当前积分：${points.points} | 连续：${points.streak ?? '?'} 天 | 签到余额：${hit.balance}`,
+      `运行时刻：${today}，${reason}`,
+      `说明：云端流水只能确认「账号当天已签到」，不区分是自动程序还是手动补签；自动签到健康度以本机 state.json 为准。`,
+      `<${REPO_URL}>`,
+    ]
+    console.log(`${targetDate} 账号已签到 ✅ +${hit.change} 分，余额 ${hit.balance}`)
+    lines.forEach((l) => console.log(l))
+    await push(`✅ GLaDOS ${targetDate} 签到成功`, lines)
     return
   }
 

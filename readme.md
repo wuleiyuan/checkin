@@ -13,7 +13,7 @@ GLaDOS [签到控制台][checkin] 的自动签到方案：**GitHub 负责调度�
 | --- | --- | --- |
 | **调度** | GitHub Actions | 每天北京时间 **08:17**（UTC 00:17）定时触发，排队、记录、失败告警 |
 | **真签到** | 本仓库 self-hosted runner（你的 Mac） | 启动真实 Chrome → 渲染 Cloudflare Turnstile → 点 Checkin → 读接口返回 |
-| **兜底巡检** | GitHub 托管 runner | 每天北京时间 **22:23**（UTC 14:23）核对积分流水，漏签 / Cookie 失效才推送 |
+| **兜底巡检推送** | GitHub 托管 runner | 每天北京时间 **22:23**（UTC 14:23）核对积分流水，**每次都推一条明确结果**：✅ 已签到 / ⚠️ 未签到或异常 / ❌ Cookie 失效；你每天只看 PushPlus 有没有推成功即可 |
 | **手动诊断** | GitHub 托管 runner | 可选，看云端 API 签到返回的真实 `code:5` |
 
 ### 为什么必须是 self-hosted runner
@@ -111,9 +111,9 @@ GLaDOS 在 Cookie 失效/未授权时**依然返回 HTTP 200**，响应体为 `{
 
 只看积分流水 `GET /api/user/points` 的 `history[]` 里 `detail == 目标日(Asia/Shanghai)` 且 `business == system:checkin` 的记录：
 
-- 已签 → 静默绿灯，不打扰
-- 未签 / Cookie 失效 → 推送提醒
-- 接口不可用 → 变红但不推送（不制造假报警）
+- 已签 → 推 ✅ 签到成功（含积分 / 余额 / 连续天数）
+- 未签 → 推 ⚠️ 未签到；Cookie 失效 → 推 ❌
+- 接口不可用 → 推 ⚠️ 未能确认（不冒充成功；某天没收到推送本身也是异常信号）
 
 按北京时间判断星期：**00:00–08:59 运行时核对昨日**，**09:00 及以后核对当日**——GitHub schedule 常延迟数小时（实测 2026-11-15 从 UTC 14:23 延迟到 19:50），不这样处理会在凌晨误报漏签。
 

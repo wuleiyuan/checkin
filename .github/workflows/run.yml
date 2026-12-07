@@ -15,7 +15,9 @@ name: run
 #
 # 现在的分工：
 #   真签到  → 本 job `browser-checkin`：self-hosted runner（这台 Mac），真实 Chrome 跑完整流程
-#   巡检    → job `monitor`：托管 runner 核对积分流水，漏签才推送提醒（22:23 北京）
+#   巡检推送 → job `monitor`：托管 runner 核对积分流水（22:23 北京），每次都推一条明确结果：
+#              ✅ 已签到 / ⚠️ 未签到或接口异常 / ❌ Cookie 失效
+#              用户每天只看 PushPlus 有没有推成功即可，无需登录网站或查 Actions
 #   诊断    → 手动 workflow_dispatch，可选云端 API 签到看到真实 code:5
 #
 # self-hosted runner 为什么合适：
@@ -45,7 +47,7 @@ on:
   schedule:
     # UTC 00:17 = 北京 08:17 —— 主签到班次（本机真实 Chrome）
     - cron: '17 0 * * *'
-    # UTC 14:23 = 北京 22:23 —— 兜底巡检，漏签才推送
+    # UTC 14:23 = 北京 22:23 —— 每日巡检，每次都推一条结果到 PushPlus
     - cron: '23 14 * * *'
 
 permissions:
@@ -95,7 +97,7 @@ jobs:
           echo "::error::code -2 → Cookie 失效，需重新抓四枚 Cookie 更新 Secret GLADOS"
           echo "::error::Chrome 未启动 → 检查 /Applications/Google Chrome.app 是否存在"
 
-  # ── 兜底巡检：云端核对积分流水，漏签才推送 ────────────────────────────────
+  # ── 每日巡检推送：云端核对积分流水，每次都推一条明确结果 ─────────────────
   monitor:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -109,8 +111,9 @@ jobs:
 
       - run: npm ci
 
-      # 已签到静默绿灯；真漏签 / Cookie 失效才推送提醒
-      - name: 兜底巡检
+      # 每次巡检都推一条：✅ 已签到 / ⚠️ 未签到或异常 / ❌ Cookie 失效
+      # 用户每天只看 PushPlus 有没有推成功即可确认签到状态
+      - name: 每日巡检与推送
         run: npm run monitor
         env:
           GLADOS: ${{ secrets.GLADOS }}

@@ -147,6 +147,9 @@ async function main() {
   const cookies = parseCookies(cookie)
 
   const probeOnly = process.env.CHECKIN_PROBE === '1'
+  // 已签到也强制点一次：用于验证「点击 → 接口返回」链路是否通。
+  // 服务端对重复签到返回 code=1，不会重复加分，也不会产生副作用。
+  const force = process.env.CHECKIN_FORCE === '1'
   let child
   let browser
 
@@ -216,7 +219,7 @@ async function main() {
     let preChecked = null
     try {
       preChecked = await todayCheckin()
-      if (preChecked && !probeOnly) {
+      if (preChecked && !probeOnly && !force) {
         log(`⏭️ 今日已签到（流水确认 +${preChecked.change} 分，余额 ${preChecked.balance}）。`)
         log('   ℹ️ 账号未漏签。若期望「本脚本完成签到」，说明今日签到已由其它端/人工完成。')
         // 账号已签 → 不是失败，Actions 保持绿色；但明确标注来源，不谎称自动成功
@@ -241,11 +244,27 @@ async function main() {
     const btnCount = await btn.count()
 
     if (probeOnly) {
+      // 登录态必须靠接口证明：/api/user/points 能取到 history 才算真登录
+      let loginOk = false
+      let pointsNote = '接口无返回'
+      try {
+        const pr = await page.evaluate(async () => {
+          const r = await fetch('/api/user/points', { credentials: 'include' })
+          return { status: r.status, body: await r.json() }
+        })
+        loginOk = pr.status === 200 && Array.isArray(pr.body?.history)
+        pointsNote = loginOk
+          ? `积分接口 200，余额 ${pr.body?.list?.[0]?.balance ?? '?'}`
+          : `积分接口 ${pr.status}，返回 ${JSON.stringify(pr.body).slice(0, 120)}`
+      } catch (e) {
+        pointsNote = `积分接口异常：${e.message}`
+      }
       log(
-        `🧪 链路自检：登录态 ${preChecked ? '✅' : '✅'}/ Turnstile token ${
+        `🧪 链路自检：登录态 ${loginOk ? '✅' : '❌'}（${pointsNote}）/ Turnstile token ${
           tokenLen > 0 ? `✅(${tokenLen})` : '⚠️(0)'
         } / Checkin 按钮 ${btnCount ? '✅ 存在' : '⚠️ 已隐藏'}`
       )
+      if (!loginOk) fail('登录态无效：Cookie 可能已失效，请重新抓四枚 Cookie')
       return
     }
 

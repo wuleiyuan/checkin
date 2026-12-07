@@ -66,9 +66,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
+      # 不用 actions/setup-node：本机 runner 自带 Node 22，而 setup-node 需要从
+      # nodejs.org 下载（这台机器直连会挂住）；直接用 runner 环境里的 node/npm。
+      - name: 确认运行时
+        run: |
+          node -v
+          npm -v
 
       - name: 安装依赖
         run: npm ci

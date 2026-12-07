@@ -2,6 +2,10 @@
   "type": "module",
   "scripts": {
     "main": "node main.js",
-    "monitor": "node monitor.js"
+    "monitor": "node monitor.js",
+    "checkin:browser": "node checkin-browser.js"
+  },
+  "dependencies": {
+    "playwright-core": "^1.65.2"
   }
 }

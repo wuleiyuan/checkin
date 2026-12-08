@@ -11,10 +11,22 @@ GLaDOS [签到控制台][checkin] 的自动签到方案：**GitHub 负责调度�
 
 | 环节 | 在哪里跑 | 做什么 |
 | --- | --- | --- |
-| **调度** | GitHub Actions | 每天北京时间 **08:17**（UTC 00:17）定时触发，排队、记录、失败告警 |
+| **调度** | GitHub Actions | 每天北京时间 **08:20 / 09:20 / 10:20 / 11:20 / 12:20 / 13:20** 共 6 个班次，排队、记录、失败告警 |
 | **真签到** | 本仓库 self-hosted runner（你的 Mac） | 启动真实 Chrome → 渲染 Cloudflare Turnstile → 点 Checkin → 读接口返回 |
 | **兜底巡检推送** | GitHub 托管 runner | 每天北京时间 **22:23**（UTC 14:23）核对积分流水，**每次都推一条明确结果**：✅ 已签到 / ⚠️ 未签到或异常 / ❌ Cookie 失效；你每天只看 PushPlus 有没有推成功即可 |
 | **手动诊断** | GitHub 托管 runner | 可选，看云端 API 签到返回的真实 `code:5` |
+
+### 为什么一天排 6 个班次
+
+这台 Mac 是笔记本，**08:20 它基本还在睡眠**——`pmset -g log` 实测每天第一次真实唤醒（HID 活动）分别在 12-01 11:54、12-02 08:09、12-04 08:11、12-06 09:40、12-07 09:27、12-08 09:15。机器睡着时 self-hosted runner 是离线的，那一刻下来的 job 没有 runner 可接。
+
+所以排 6 个错开的点，**哪个点机器醒着就哪个点签到成功**。脚本是幂等的：已签到会走「读 `/api/user/points` 流水 → 今天已有 `system:checkin` → 立刻退出」，全程几秒，不会重复签、不会多开 Chrome、不会多调一次签到接口。
+
+### 为什么不再按 cron 字符串区分班次
+
+2026-12-08 实测：GitHub 免费版 `schedule` 漂移极大——当天 08:17 的班次**根本没有触发**，而 22:23 的班次被延迟了 **13 小时**，到北京时间 11:39 才 fire。旧 workflow 用 `github.event.schedule == '17 0 * * *'` 精确匹配 cron 字符串来区分「签到班次 / 巡检班次」，于是那次 11:39 的 schedule 只跑了 monitor，签到 job 因为 cron 对不上被**整条 skip**（run 47980475299 就是这么回事）。
+
+现在的写法：`checkin.yml` 里**只要是 `schedule` 事件就尝试签到**，不看 cron 字符串；巡检同理。签到与巡检也拆成了两个独立 workflow，互不牵连。
 
 ### 为什么必须是 self-hosted runner
 
@@ -33,7 +45,7 @@ GLaDOS 自 2026-11 起，签到流程第 3 步要求 **Cloudflare Turnstile toke
 
 ### 为什么用 self-hosted runner 而不是本机 launchd
 
-- **睡过的班次不会丢**：GitHub 负责排队，Mac 睡眠错过 08:17 后醒来会领到排队中的任务补跑；launchd 的时间点过了就是过了。
+- **睡过的班次不会丢**：GitHub 负责排队，Mac 睡眠错过某个班次后醒来会领到排队中的任务补跑；launchd 的时间点过了就是过了。配合一天 6 个错开的时间点，覆盖你实际起床的时间窗。
 - **调度与执行分离**：时间表、历史、失败通知都在 GitHub 上看得到，不用翻本机日志。
 - **单点权威**：签到成功与否有 GitHub Actions 的绿/红记录，不依赖本机 `state.json`。
 
@@ -65,6 +77,16 @@ tar xzf runner.tar.gz
 > `svc.sh` 必须在**普通终端**里跑，不要放在沙箱/受限 shell 里——受限环境下 `launchctl bootstrap` 会返回
 > `Bootstrap failed: 5: Input/output error`。
 
+装完后建议给 plist 补一个 `KeepAlive`（`svc.sh` 默认只写 `RunAtLoad`）。没有它时，runner 进程一旦异常退出（例如日志里出现过的 `Runner connect error: The SSL connection could not be established`）launchd 不会拉起，runner 会一直离线：
+
+```bash
+# 编辑 ~/Library/LaunchAgents/actions.runner.wuleiyuan-checkin.mac-glados.plist，在 RunAtLoad 后加：
+#   <key>KeepAlive</key>
+#   <dict><key>SuccessfulExit</key><false/></dict>
+launchctl bootout   gui/501/actions.runner.wuleiyuan-checkin.mac-glados
+launchctl bootstrap gui/501 ~/Library/LaunchAgents/actions.runner.wuleiyuan-checkin.mac-glados.plist
+```
+
 确认在线：
 
 ```bash
@@ -84,11 +106,10 @@ gh api repos/wuleiyuan/checkin/actions/runners --jq '.runners[]|{name,status,lab
 
 ### 三、日常
 
-- 什么都不用做。北京时间 08:17 自动签到，22:23 自动巡检。
-- 想手动跑一次：Actions → run → Run workflow，`mode` 选：
-  - `browser`：本机真实浏览器立即签到（跑在你的 Mac 上）
-  - `monitor`：只巡检（默认）
-  - `api`：云端 API 诊断，故意暴露真实 `code:5`
+- 什么都不用做。北京时间 08:20–13:20 共 6 个班次自动签到（醒着的那班成功，其余秒退），22:23 自动巡检推送。
+- 想手动跑一次：
+  - 签到：Actions → **checkin** → Run workflow，`mode` 选 `browser`（立即签）/ `probe`（只自检链路，不点签到）
+  - 巡检与诊断：Actions → **run** → Run workflow，`mode` 选 `monitor`（只巡检）/ `api`（云端 API 诊断，故意暴露真实 `code:5`）
 
 ## 结果判定
 
@@ -149,7 +170,8 @@ CDP 走 `127.0.0.1:9333`，如果有 `HTTP_PROXY` 之类的环境变量，回环
 | `checkin-browser.js` | 本机真实 Chrome 签到（self-hosted runner 执行） |
 | `main.js` | 纯 API 签到，仅用于云端诊断（`code:5` 复现） |
 | `monitor.js` | 云端积分流水巡检 |
-| `.github/workflows/run.yml` | 三个 job：`browser-checkin` / `monitor` / `api-diagnostic` |
+| `.github/workflows/checkin.yml` | 签到：self-hosted runner + 真实 Chrome，一天 6 个 schedule 点，schedule 事件一律尝试 |
+| `.github/workflows/run.yml` | 巡检与诊断：`monitor`（22:23 推送）/ `api-diagnostic`（手动看 code:5） |
 
 [glados]: https://github.com/glados-network/GLaDOS
 [checkin]: https://glados.rocks/console/checkin

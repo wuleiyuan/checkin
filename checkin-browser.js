@@ -15,7 +15,7 @@
  *   2. npm ci 装好 playwright-core
  *   3. 环境变量 GLADOS = 四枚 Cookie（koa:sess、koa:sess.sig、gld:sess、gld:sess.sig）
  *      本脚本会把 Cookie 写进浏览器上下文，不需要 cookie.txt 文件。
- *   4. runner 进程能访问本机回环端口（默认 9333，可用 CHECKIN_PORT 覆盖）
+ *   4. runner 进程能访问本机回环端口（默认 9334，可用 CHECKIN_PORT 覆盖）
  *
  * 判定口径（沿用 2026-11-14 原则）：
  *   只有 code === 0 才算「本脚本签到成功」。
@@ -32,7 +32,9 @@ import path from 'node:path'
 import { chromium } from 'playwright-core'
 
 const BASE = path.dirname(new URL(import.meta.url).pathname)
-const PORT = Number(process.env.CHECKIN_PORT || 9333)
+// 本机保底的 checkin.js 占用 9333；两个脚本都会清理端口上的残留 Chrome，
+// 用同一个端口会互相 kill，所以这里固定走 9334。
+const PORT = Number(process.env.CHECKIN_PORT || 9334)
 const CHROME =
   process.env.CHROME_PATH ||
   (process.platform === 'darwin'
@@ -254,7 +256,7 @@ async function main() {
         })
         loginOk = pr.status === 200 && Array.isArray(pr.body?.history)
         pointsNote = loginOk
-          ? `积分接口 200，余额 ${pr.body?.list?.[0]?.balance ?? '?'}`
+          ? `积分接口 200，余额 ${pr.body?.points ?? '?'}`
           : `积分接口 ${pr.status}，返回 ${JSON.stringify(pr.body).slice(0, 120)}`
       } catch (e) {
         pointsNote = `积分接口异常：${e.message}`
@@ -300,7 +302,17 @@ async function main() {
     const code = result.code
     const msg = result.message || ''
     if (code === 0) {
-      log(`✅ 签到成功：+${result.points} 积分，余额 ${result.list?.[0]?.balance || '?'}，连续 ${result.streak} 天`)
+      // /api/user/checkin 成功时返回 { code:0, points:<本次得分>, ... }
+      // 余额在 /api/user/points 的 points 字段，签完再查一次拿准确值
+      let bal = '?'
+      try {
+        const p2 = await page.evaluate(async () => {
+          const r = await fetch('/api/user/points', { credentials: 'include' })
+          return await r.json()
+        })
+        bal = p2?.points ?? '?'
+      } catch {}
+      log(`✅ 签到成功：+${result.points} 积分，余额 ${bal}${result.streak ? `，连续 ${result.streak} 天` : ''}`)
     } else if (code === 1 || /already|repeat|已签/i.test(msg)) {
       log(`⏭️ 接口返回今日已签到（code=1）：${msg}`)
     } else if (code === 5) {

@@ -1,52 +1,30 @@
 name: run
 
-# 2026-12-07 修订（v3）：GitHub 做调度中枢，本机 Mac 做真实浏览器执行。
+# 2026-12-08 修订（v4）：签到已拆到 checkin.yml，本文件只负责巡检与诊断。
 #
-# 背景（2026-11 起的现实）：
-#   GLaDOS 签到第 3 步要求 Cloudflare Turnstile token。托管 runner 是数据中心 IP，
-#   CF 的 pat 端点直接 401，Turnstile 组件不渲染，token 恒为 0 → 接口 code:5。
-#   2026-11-14 三轮实测（有界面 Chrome + xvfb、强制 IPv4、webdriver=false）
-#   与 2026-11-19 复核结论一致：
-#     - sitekey 0x4AAAAAAFF5pkT0bg7fX7nw 未变
-#     - challenge 接口正常下发 nonce / ttl=300s
-#     - proof = SHA256(nonce + ".glados-observe-v1") 服务端仍然接受
-#     - 唯一缺的就是第 3 步 turnstile token，托管 runner 生成不出来
-#   这是 CF 对机房 IP 的策略，不是代码 bug，改代码修不了，只能换「真实浏览器 + 家宽 IP」。
+# 拆分原因见 checkin.yml 头部注释：
+#   旧版把三个 job 塞在一个 workflow 里，用 `github.event.schedule == '17 0 * * *'`
+#   精确匹配 cron 字符串来区分班次。GitHub 免费版 schedule 漂移极大——12-08 那天
+#   08:17 的班次根本没 fire，22:23 的班次被延迟 13 小时到北京 11:39 才 fire，
+#   于是那次 run 只跑了 monitor，签到 job 因为 cron 对不上被整条 skip。
 #
-# 现在的分工：
-#   真签到  → 本 job `browser-checkin`：self-hosted runner（这台 Mac），真实 Chrome 跑完整流程
-#   巡检推送 → job `monitor`：托管 runner 核对积分流水（22:23 北京），每次都推一条明确结果：
-#              ✅ 已签到 / ⚠️ 未签到或接口异常 / ❌ Cookie 失效
-#              用户每天只看 PushPlus 有没有推成功即可，无需登录网站或查 Actions
-#   诊断    → 手动 workflow_dispatch，可选云端 API 签到看到真实 code:5
-#
-# self-hosted runner 为什么合适：
-#   GitHub 负责定时与排队，Mac 睡过时间点不会丢——醒来自动领任务补跑，
-#   比 launchd 直接跳过更可靠。runner 离线太久则 job 排队，恢复后自动执行。
-#
-# 判定口径（沿用 2026-11-14 原则）：
-#   只有 code === 0 才算「签到成功」。
-#   code 1 = 今日已签到（可能是别的端签的，账号没漏签，但不谎称本程序成功）。
-#   code 5 = Turnstile 未过；code 4 = 设备校验；code -2 = Cookie 失效。
-#
-# monitor.js 只认积分流水里的硬证据：detail == 目标日(Asia/Shanghai) 且
-# business == system:checkin。流水只能证明「账号没漏签」，不能证明「自动签到成功」。
+# 现在：
+#   签到 → checkin.yml（schedule 一律尝试，一天 6 个点，幂等）
+#   巡检 → 本文件 monitor job（北京时间 22:23，托管 runner，每次都推 PushPlus）
+#   诊断 → 本文件 api-diagnostic job（手动，故意暴露真实 code:5）
 
 on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'browser=本机真实浏览器立即签到；api=云端API诊断(会看到真实code:5)；monitor=只巡检'
+        description: 'monitor=只巡检并推送；api=云端 API 诊断（会看到真实 code:5）'
         required: false
         default: 'monitor'
         type: choice
         options:
           - monitor
-          - browser
           - api
   schedule:
-    # UTC 00:17 = 北京 08:17 —— 主签到班次（本机真实 Chrome）
-    - cron: '17 0 * * *'
     # UTC 14:23 = 北京 22:23 —— 每日巡检，每次都推一条结果到 PushPlus
     - cron: '23 14 * * *'
 
@@ -54,54 +32,17 @@ permissions:
   contents: read
 
 concurrency:
-  group: glados-${{ github.ref }}
+  group: glados-monitor
   cancel-in-progress: false
 
 jobs:
-  # ── 主链路：本机真实 Chrome 签到 ───────────────────────────────────────────
-  browser-checkin:
-    # 只在 self-hosted 上跑；runner 需要在仓库 Settings → Actions → Runners 里
-    # 正常在线，label 含 glados（本机 runner 名 mac-glados，labels: glados,macos,arm64）
-    runs-on: [self-hosted, glados]
-    timeout-minutes: 25
-    if: ${{ (github.event_name == 'schedule' && github.event.schedule == '17 0 * * *') || (github.event_name == 'workflow_dispatch' && inputs.mode == 'browser') }}
-    steps:
-      - uses: actions/checkout@v4
-
-      # 不用 actions/setup-node：本机 runner 自带 Node 22，而 setup-node 需要从
-      # nodejs.org 下载（这台机器直连会挂住）；直接用 runner 环境里的 node/npm。
-      - name: 确认运行时
-        run: |
-          node -v
-          npm -v
-
-      - name: 安装依赖
-        run: npm ci
-
-      - name: 真实浏览器签到
-        run: npm run checkin:browser
-        env:
-          # 四枚 Cookie：koa:sess、koa:sess.sig、gld:sess、gld:sess.sig
-          GLADOS: ${{ secrets.GLADOS }}
-          # 与 Cookie 同源浏览器的完整 UA（可选，覆盖脚本默认值）
-          GLADOS_USER_AGENT: ${{ vars.GLADOS_USER_AGENT }}
-          # 链路自检：1 = 只检查登录态/Turnstile/按钮，不点签到
-          CHECKIN_PROBE: ${{ vars.CHECKIN_PROBE }}
-
-      - name: 失败时提示
-        if: failure()
-        run: |
-          echo "::error::本机浏览器签到失败。常见原因："
-          echo "::error::code 5 → Turnstile 未过，检查本机网络/IP 是否被 CF 标记"
-          echo "::error::code 4 → 设备校验，删除 Chrome profile 重试，或更新 UA"
-          echo "::error::code -2 → Cookie 失效，需重新抓四枚 Cookie 更新 Secret GLADOS"
-          echo "::error::Chrome 未启动 → 检查 /Applications/Google Chrome.app 是否存在"
-
   # ── 每日巡检推送：云端核对积分流水，每次都推一条明确结果 ─────────────────
   monitor:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    if: ${{ (github.event_name == 'schedule' && github.event.schedule == '23 14 * * *') || (github.event_name == 'workflow_dispatch' && inputs.mode == 'monitor') }}
+    # 同样不再精确匹配 cron 字符串：schedule 事件一律跑巡检。
+    # 巡检是幂等的只读操作，多跑几次没有副作用，只会多推一条消息。
+    if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'monitor') }}
     steps:
       - uses: actions/checkout@v4
 
@@ -112,7 +53,6 @@ jobs:
       - run: npm ci
 
       # 每次巡检都推一条：✅ 已签到 / ⚠️ 未签到或异常 / ❌ Cookie 失效
-      # 用户每天只看 PushPlus 有没有推成功即可确认签到状态
       - name: 每日巡检与推送
         run: npm run monitor
         env:
@@ -138,5 +78,4 @@ jobs:
         run: npm run main
         env:
           GLADOS: ${{ secrets.GLADOS }}
-          TURNSTILE_TOKEN: ${{ secrets.TURNSTILE_TOKEN }}
           NOTIFY: ''

@@ -1,32 +1,51 @@
 # Checkin
 
-GLaDOS [签到控制台][checkin] 的自动签到方案：**GitHub 负责调度，本机 Mac 用真实 Chrome 执行**。
+GLaDOS [签到控制台][checkin] 的自动签到方案：**本机 Mac 负责触发，GitHub Actions 用真实 Chrome 执行**。
 
 ([GLaDOS][glados] 可用邀请码: `MW4DK-O0RSF-C7AOU-EN1MP`, 双方都有奖励天数)
 
-> **重要（2026-12-07 修订）**：GitHub Actions **重新负责签到**，但执行者不是云端虚拟机，
-> 而是挂在本仓库上的 **self-hosted runner（你自己的 Mac）**。云端虚拟机永远签不了，原因见下。
+> **重要（2026-12-08 修订）**：签到**执行**在 GitHub Actions 的 **self-hosted runner（你自己的 Mac）**
+> 上用真实 Chrome 完成，日志与红绿状态都留在 GitHub；但**触发**由本机 launchd 发起。
+> 原因是 GitHub 免费版的 `schedule` 并不按 cron 逐条执行（实测见下），把它当唯一触发器会漏签。
 
 ## 它怎么工作
 
 | 环节 | 在哪里跑 | 做什么 |
 | --- | --- | --- |
-| **调度** | GitHub Actions | 每天北京时间 **08:20 / 09:20 / 10:20 / 11:20 / 12:20 / 13:20** 共 6 个班次，排队、记录、失败告警 |
+| **触发** | 本机 launchd（`com.wuleiyuan.glados-trigger`） | 每天北京时间 **08:30 / 10:30 / 13:30 / 21:30** 调 `gh workflow run`；launchd 有「错过则唤醒后补跑」语义 |
 | **真签到** | 本仓库 self-hosted runner（你的 Mac） | 启动真实 Chrome → 渲染 Cloudflare Turnstile → 点 Checkin → 读接口返回 |
 | **兜底巡检推送** | GitHub 托管 runner | 每天北京时间 **22:23**（UTC 14:23）核对积分流水，**每次都推一条明确结果**：✅ 已签到 / ⚠️ 未签到或异常 / ❌ Cookie 失效；你每天只看 PushPlus 有没有推成功即可 |
 | **手动诊断** | GitHub 托管 runner | 可选，看云端 API 签到返回的真实 `code:5` |
 
-### 为什么一天排 6 个班次
+### 为什么不由 GitHub `schedule` 直接触发（2026-12-08 实测）
 
-这台 Mac 是笔记本，**08:20 它基本还在睡眠**——`pmset -g log` 实测每天第一次真实唤醒（HID 活动）分别在 12-01 11:54、12-02 08:09、12-04 08:11、12-06 09:40、12-07 09:27、12-08 09:15。机器睡着时 self-hosted runner 是离线的，那一刻下来的 job 没有 runner 可接。
+原来的设计是「GitHub 排 6 个 cron 点，哪个点机器醒着就哪个点签」。实测证明这条路不通：
 
-所以排 6 个错开的点，**哪个点机器醒着就哪个点签到成功**。脚本是幂等的：已签到会走「读 `/api/user/points` 流水 → 今天已有 `system:checkin` → 立刻退出」，全程几秒，不会重复签、不会多开 Chrome、不会多调一次签到接口。
+**GitHub 免费版每天最多 fire 一次 `schedule`，且时刻大幅漂移。** 统计 11-22 ~ 12-08 的 `event=schedule` 记录，几乎每天只有 **1 条**（11-24 是唯一例外，2 条）；触发时刻换算北京时间分别是 11-39 / 05:57 / 05:56 / 06:03 / 00:41 / 20:32 / 12:47 / 05:50 / 05:47 / 06:46 / 07:05 / 07:09——**大多落在清晨 5–7 点**，正是这台 Mac 睡眠的时段。
 
-### 为什么不再按 cron 字符串区分班次
+2026-12-08 的验证最直接：当天排了 08:20 / 09:20 / 10:20 / 11:20 / 12:20 / 13:20 六个 cron，实测 **12:20 与 13:20 均未触发**，全天只有 03:39 UTC 一条，还是旧的 22:23 cron 延迟 13 小时来的（run 47980475299），并且因为当时 workflow 用 cron 字符串区分班次，签到 job 被整条 skip。
 
-2026-12-08 实测：GitHub 免费版 `schedule` 漂移极大——当天 08:17 的班次**根本没有触发**，而 22:23 的班次被延迟了 **13 小时**，到北京时间 11:39 才 fire。旧 workflow 用 `github.event.schedule == '17 0 * * *'` 精确匹配 cron 字符串来区分「签到班次 / 巡检班次」，于是那次 11:39 的 schedule 只跑了 monitor，签到 job 因为 cron 对不上被**整条 skip**（run 47980475299 就是这么回事）。
+**结论：cron 数量加多少都没用，GitHub 侧不能作为可靠触发器。**
 
-现在的写法：`checkin.yml` 里**只要是 `schedule` 事件就尝试签到**，不看 cron 字符串；巡检同理。签到与巡检也拆成了两个独立 workflow，互不牵连。
+### 本机触发的做法
+
+launchd 的 `StartCalendarInterval` 具备「错过则在唤醒后补跑」语义，正好补上 GitHub 缺的那一环：
+
+```
+本机 launchd（08:30 / 10:30 / 13:30 / 21:30）
+  → ~/.glados-checkin/trigger-checkin.sh
+    → gh workflow run checkin.yml -f mode=browser
+      → GitHub self-hosted runner 领任务
+        → checkin-browser.js 用真实 Chrome 签到
+```
+
+脚本做的事：等网络就绪（最多 10×5 秒）→ 检查是否已有排队/运行中的 checkin run（有就跳过，不叠加）→ 触发 → 记日志到 `~/.glados-checkin/trigger.log`。文件锁防重入。
+
+**幂等性**：`checkin-browser.js` 自带「今日已签则 8 秒退出」的判断（读 `/api/user/points` 流水 → 今天已有 `system:checkin` → 直接跳过）。所以四个班次重复触发只会多几条「⏭️ 今日已签到」，不会重复签到、不会多开 Chrome。
+
+### 为什么保留 `schedule` 也照跑
+
+`checkin.yml` 里仍留着 `schedule`，且**只要是 `schedule` 事件就尝试签到**，不看 cron 字符串。这样 GitHub 万一真的 fire 了（哪怕漂到任意时刻），只要 Mac 醒着就多一次机会；配合本机触发，两边互补。
 
 ### 为什么必须是 self-hosted runner
 
@@ -43,11 +62,16 @@ GLaDOS 自 2026-11 起，签到流程第 3 步要求 **Cloudflare Turnstile toke
 
 换到自己的 Mac（家宽 IP + 真实 Chrome）后，token 正常生成，签到就是正常通过验证，不是绕过。
 
-### 为什么用 self-hosted runner 而不是本机 launchd
+### 为什么用 self-hosted runner 而不是纯本机 launchd
 
-- **睡过的班次不会丢**：GitHub 负责排队，Mac 睡眠错过某个班次后醒来会领到排队中的任务补跑；launchd 的时间点过了就是过了。配合一天 6 个错开的时间点，覆盖你实际起床的时间窗。
-- **调度与执行分离**：时间表、历史、失败通知都在 GitHub 上看得到，不用翻本机日志。
-- **单点权威**：签到成功与否有 GitHub Actions 的绿/红记录，不依赖本机 `state.json`。
+早晚都是本机在跑，但**执行放在 GitHub Actions 里**有几个实在的好处：
+
+- **单点权威**：签到成功与否有 GitHub Actions 的绿/红记录和历史，不用翻本机 `state.json`。
+- **推送与告警统一**：失败会走 GitHub 的失败通知，巡检 job 也读同一套 Secret。
+- **环境干净**：runner 每次 checkout 出新工作区，不会有本机残留的 node_modules / cookie.txt 干扰。
+- **换机器容易**：runner 装好、Cookie 配好即可，本机只需要一个 `gh workflow run`。
+
+代价是依赖 runner 在线。现在本机触发保证了「触发时机器刚醒」，此时 runner 必然在线，矛盾解开。
 
 ## 使用说明
 
@@ -104,12 +128,31 @@ gh api repos/wuleiyuan/checkin/actions/runners --jq '.runners[]|{name,status,lab
    - `GLADOS_USER_AGENT`：与 Cookie 同源浏览器的完整 UA（默认用脚本内置的 Chrome/157 macOS UA）。
    - `CHECKIN_PROBE=1`：链路自检模式，只检查登录态 / Turnstile / 按钮，不点签到。
 
-### 三、日常
+### 三、装本机触发器（一次性）
 
-- 什么都不用做。北京时间 08:20–13:20 共 6 个班次自动签到（醒着的那班成功，其余秒退），22:23 自动巡检推送。
+```bash
+# 1. 脚本已在 ~/.glados-checkin/trigger-checkin.sh，先手动试一次
+bash ~/.glados-checkin/trigger-checkin.sh && tail -3 ~/.glados-checkin/trigger.log
+
+# 2. plist 已在 ~/Library/LaunchAgents/com.wuleiyuan.glados-trigger.plist，装成常驻
+launchctl bootout gui/501/com.wuleiyuan.glados-trigger 2>/dev/null
+launchctl bootstrap gui/501 ~/Library/LaunchAgents/com.wuleiyuan.glados-trigger.plist
+
+# 3. 确认四个班次已注册
+launchctl print gui/501/com.wuleiyuan.glados-trigger | grep -A3 calendarinterval
+```
+
+plist 里的 `StartCalendarInterval` 是四班：08:30 / 10:30 / 13:30 / 21:30。要改时间直接编辑 plist 后重新 `bootout` + `bootstrap`。
+
+> `launchctl bootstrap` 必须在真实登录会话里跑。在受限 shell 里会报 `Bootstrap failed: 5: Input/output error`。
+
+### 四、日常
+
+- 什么都不用做。北京时间 08:30 / 10:30 / 13:30 / 21:30 本机自动触发，GitHub 上执行签到（已签则秒退），22:23 自动巡检推送。
 - 想手动跑一次：
-  - 签到：Actions → **checkin** → Run workflow，`mode` 选 `browser`（立即签）/ `probe`（只自检链路，不点签到）
+  - 签到：`bash ~/.glados-checkin/trigger-checkin.sh`，或 Actions → **checkin** → Run workflow，`mode` 选 `browser`（立即签）/ `probe`（只自检链路，不点签到）
   - 巡检与诊断：Actions → **run** → Run workflow，`mode` 选 `monitor`（只巡检）/ `api`（云端 API 诊断，故意暴露真实 `code:5`）
+- 看本机触发记录：`tail -20 ~/.glados-checkin/trigger.log`
 
 ## 结果判定
 
@@ -170,8 +213,10 @@ CDP 走 `127.0.0.1:9333`，如果有 `HTTP_PROXY` 之类的环境变量，回环
 | `checkin-browser.js` | 本机真实 Chrome 签到（self-hosted runner 执行） |
 | `main.js` | 纯 API 签到，仅用于云端诊断（`code:5` 复现） |
 | `monitor.js` | 云端积分流水巡检 |
-| `.github/workflows/checkin.yml` | 签到：self-hosted runner + 真实 Chrome，一天 6 个 schedule 点，schedule 事件一律尝试 |
+| `.github/workflows/checkin.yml` | 签到：self-hosted runner + 真实 Chrome；`schedule` 事件一律尝试，主要由本机触发 |
 | `.github/workflows/run.yml` | 巡检与诊断：`monitor`（22:23 推送）/ `api-diagnostic`（手动看 code:5） |
+| `~/Library/LaunchAgents/com.wuleiyuan.glados-trigger.plist` | 本机触发器：08:30 / 10:30 / 13:30 / 21:30 调 `gh workflow run` |
+| `~/.glados-checkin/trigger-checkin.sh` | 触发脚本：等网络 → 查重 → `gh workflow run checkin.yml`，日志在 `~/.glados-checkin/trigger.log` |
 
 [glados]: https://github.com/glados-network/GLaDOS
 [checkin]: https://glados.rocks/console/checkin
